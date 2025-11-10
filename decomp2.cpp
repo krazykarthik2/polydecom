@@ -12,6 +12,7 @@
 #include <queue>
 #include <string>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <iostream>
 #include <limits>
@@ -151,6 +152,12 @@ static int g_simpl_targetTriangles = 0;
 static std::mutex g_simpl_mutex;
 static std::unique_ptr<SimplMesh> g_simpl_result;
 static std::atomic<bool> g_simpl_done(false);
+
+// Decomposition + nesting globals
+static std::atomic<bool> g_decomp_running(false);
+static std::atomic<int> g_decomp_progress(0); // stage/progress indicator
+static std::mutex g_decomp_mutex;
+static std::string g_decomp_lastOutput; // path to last SVG
 
 static Matrix4d planeQuadric(const Vector3d &a, const Vector3d &b, const Vector3d &c)
 {
@@ -517,6 +524,437 @@ BoundingBox ComputeBounds(const MeshData &m)
     return box;
 }
 
+// ---------- Decompose (panelization) + 2D nesting (simple heuristic) ----------
+struct P2 { double x, y; };
+
+// 2D cross
+static double cross2(const P2 &a, const P2 &b, const P2 &c)
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+// Monotone chain convex hull (unique points expected)
+static std::vector<P2> convexHull(std::vector<P2> pts)
+{
+    std::vector<P2> H;
+    if (pts.size() <= 1) return pts;
+    std::sort(pts.begin(), pts.end(), [](const P2 &a, const P2 &b) { if (a.x != b.x) return a.x < b.x; return a.y < b.y; });
+    // lower
+    for (auto &p : pts)
+    {
+        while (H.size() >= 2 && cross2(H[H.size()-2], H[H.size()-1], p) <= 0) H.pop_back();
+        H.push_back(p);
+    }
+    // upper
+    size_t lower_size = H.size();
+    for (int i = (int)pts.size()-2; i >= 0; --i)
+    {
+        auto &p = pts[i];
+        while (H.size() > lower_size && cross2(H[H.size()-2], H[H.size()-1], p) <= 0) H.pop_back();
+        H.push_back(p);
+    }
+    if (!H.empty()) H.pop_back();
+    return H;
+}
+
+// Decompose simplified mesh into panels by region-growing using face normal similarity
+static std::vector<std::vector<int>> decomposeToPanels(const SimplMesh &sm, double angleThresholdDeg = 30.0)
+{
+    int F = (int)sm.F.size();
+    std::vector<Vector3d> fnorm(F);
+    for (int i = 0; i < F; ++i)
+    {
+        auto f = sm.F[i];
+        Vector3d A = sm.V[f[0]], B = sm.V[f[1]], C = sm.V[f[2]];
+        Vector3d n = (B - A).cross(C - A);
+        double nl = n.norm();
+        if (nl < 1e-12) n = Vector3d(0,1,0); else n /= nl;
+        fnorm[i] = n;
+    }
+    // build edge->faces map
+    std::unordered_map<std::size_t, std::vector<int>> edgeToFaces;
+    auto edgeHashPair = [&](int a, int b) -> std::size_t {
+        if (a > b) std::swap(a,b);
+        return ( (std::size_t)a << 32 ) ^ (std::size_t)b;
+    };
+    for (int fi = 0; fi < F; ++fi)
+    {
+        auto f = sm.F[fi];
+        edgeToFaces[edgeHashPair(f[0], f[1])].push_back(fi);
+        edgeToFaces[edgeHashPair(f[1], f[2])].push_back(fi);
+        edgeToFaces[edgeHashPair(f[2], f[0])].push_back(fi);
+    }
+
+    std::vector<int> assign(F, -1);
+    std::vector<std::vector<int>> panels;
+    double cosThresh = cos(angleThresholdDeg * M_PI / 180.0);
+    for (int f0 = 0; f0 < F; ++f0)
+    {
+        if (assign[f0] != -1) continue;
+        int pid = (int)panels.size();
+        panels.emplace_back();
+        // BFS
+        std::vector<int> q; q.push_back(f0); assign[f0] = pid;
+        for (size_t qi = 0; qi < q.size(); ++qi)
+        {
+            int f = q[qi];
+            panels[pid].push_back(f);
+            // for each edge of f, find adjacent faces
+            auto fidx = sm.F[f];
+            std::array<std::pair<int,int>,3> edges = { std::make_pair(fidx[0], fidx[1]), std::make_pair(fidx[1], fidx[2]), std::make_pair(fidx[2], fidx[0]) };
+            for (auto &e : edges)
+            {
+                auto it = edgeToFaces.find(edgeHashPair(e.first, e.second));
+                if (it == edgeToFaces.end()) continue;
+                for (int nb : it->second)
+                {
+                    if (assign[nb] != -1) continue;
+                    // compare normals
+                    double dot = fnorm[f].dot(fnorm[nb]);
+                    if (dot >= cosThresh)
+                    {
+                        assign[nb] = pid;
+                        q.push_back(nb);
+                    }
+                }
+            }
+        }
+    }
+    return panels;
+}
+
+// Project a set of 3D points to a plane and return 2D coords and convex hull
+static void projectPanelTo2D(const SimplMesh &sm, const std::vector<int> &faces, std::vector<P2> &out_pts, std::vector<P2> &out_hull)
+{
+    std::unordered_set<int> verts;
+    for (int fi : faces)
+    {
+        auto f = sm.F[fi]; verts.insert(f[0]); verts.insert(f[1]); verts.insert(f[2]);
+    }
+    // compute centroid and average normal
+    Vector3d centroid = Vector3d::Zero();
+    Vector3d avgN = Vector3d::Zero();
+    std::vector<int> vidx; vidx.reserve(verts.size());
+    for (int v : verts) { centroid += sm.V[v]; vidx.push_back(v); }
+    centroid /= (double)vidx.size();
+    for (int fi : faces)
+    {
+        auto f = sm.F[fi];
+        Vector3d A = sm.V[f[0]], B = sm.V[f[1]], C = sm.V[f[2]];
+        Vector3d n = (B - A).cross(C - A);
+        double nl = n.norm(); if (nl < 1e-12) n = Vector3d(0,1,0); else n /= nl;
+        avgN += n;
+    }
+    double nl = avgN.norm(); if (nl < 1e-12) avgN = Vector3d(0,1,0); else avgN /= nl;
+    // build local basis u,v
+    Vector3d up;
+    if (std::fabs(avgN.z()) < 0.9) up = Vector3d(0,0,1); else up = Vector3d(0,1,0);
+    Vector3d u = avgN.cross(up); u.normalize();
+    Vector3d v = avgN.cross(u); v.normalize();
+    out_pts.clear(); out_pts.reserve(vidx.size());
+    for (int vid : vidx)
+    {
+        Vector3d p = sm.V[vid];
+        P2 q; q.x = (p - centroid).dot(u); q.y = (p - centroid).dot(v);
+        out_pts.push_back(q);
+    }
+    out_hull = convexHull(out_pts);
+}
+
+// Flatten a panel (set of faces) into a non-overlapping triangle net by building a spanning tree
+// and rotating child faces into the root face's plane around shared edges. Output per-triangle 2D coords.
+static void flattenPanelToNet(const SimplMesh &sm, const std::vector<int> &faces, std::vector<std::array<P2,3>> &out_tris)
+{
+    out_tris.clear();
+    if (faces.empty()) return;
+    int F = (int)sm.F.size();
+    // Build edge->faces map
+    auto edgeKey = [&](int a, int b) -> std::uint64_t { if (a>b) std::swap(a,b); return ( (std::uint64_t)a<<32 ) | (std::uint64_t)b; };
+    std::unordered_map<std::uint64_t, std::vector<int>> edgeToFaces;
+    for (int fi : faces)
+    {
+        auto f = sm.F[fi];
+        edgeToFaces[edgeKey(f[0],f[1])].push_back(fi);
+        edgeToFaces[edgeKey(f[1],f[2])].push_back(fi);
+        edgeToFaces[edgeKey(f[2],f[0])].push_back(fi);
+    }
+    // adjacency
+    std::unordered_map<int, std::vector<int>> adj;
+    for (auto &kv : edgeToFaces)
+    {
+        auto &v = kv.second;
+        for (size_t i=0;i<v.size();++i) for (size_t j=i+1;j<v.size();++j)
+        {
+            adj[v[i]].push_back(v[j]); adj[v[j]].push_back(v[i]);
+        }
+    }
+    // pick root face
+    int root = faces[0];
+    // compute root face plane basis
+    auto rf = sm.F[root];
+    Vector3d A = sm.V[rf[0]], B = sm.V[rf[1]], C = sm.V[rf[2]];
+    Vector3d nroot = (B-A).cross(C-A); nroot.normalize();
+    Vector3d up = (std::fabs(nroot.z()) < 0.9) ? Vector3d(0,0,1) : Vector3d(0,1,0);
+    Vector3d ux = nroot.cross(up); ux.normalize();
+    Vector3d uy = nroot.cross(ux); uy.normalize();
+    Vector3d origin = (A + B + C) / 3.0;
+
+    // placed face transforms: store 3D coordinates of face vertices after unfolding
+    std::unordered_map<int, std::array<Vector3d,3>> placed3d;
+    // queue BFS
+    std::queue<int> q; q.push(root);
+    placed3d[root] = {A, B, C};
+    std::unordered_set<int> inFaces(faces.begin(), faces.end());
+    std::unordered_set<int> visited; visited.insert(root);
+    while (!q.empty())
+    {
+        int f = q.front(); q.pop();
+        auto fv = sm.F[f];
+        auto p3 = placed3d[f];
+        // for each neighbor
+        for (int nb : adj[f])
+        {
+            if (visited.find(nb) != visited.end()) continue;
+            if (inFaces.find(nb) == inFaces.end()) continue;
+            // find shared edge between f and nb
+            auto nbv = sm.F[nb];
+            int sa=-1,sb=-1;
+            for (int i=0;i<3;++i) for (int j=0;j<3;++j) if (fv[i]==nbv[j]) {
+                int k = (i+1)%3; int l = (j+1)%3;
+                if (fv[k]==nbv[l]) { sa=fv[i]; sb=fv[k]; }
+            }
+            if (sa==-1) { visited.insert(nb); q.push(nb); continue; }
+            // compute 3D positions for nb by rotating it around shared edge to align with plane of f
+            // get original positions
+            Vector3d na = sm.V[sa], nbp = sm.V[sb];
+            // find third vertex of nb
+            int tc=-1; for (int t=0;t<3;++t) if (nbv[t]!=sa && nbv[t]!=sb) tc = nbv[t];
+            Vector3d tcv = sm.V[tc];
+            // compute normals
+            auto fA = sm.V[fv[0]], fB = sm.V[fv[1]], fC = sm.V[fv[2]];
+            Vector3d nf = (fB-fA).cross(fC-fA); if (nf.norm()>1e-12) nf.normalize();
+            auto nA = sm.V[nbv[0]], nB = sm.V[nbv[1]], nC = sm.V[nbv[2]];
+            Vector3d nn = (nB-nA).cross(nC-nA); if (nn.norm()>1e-12) nn.normalize();
+            // axis and angle
+            Vector3d axis = (nbp - na); if (axis.norm() < 1e-12) { visited.insert(nb); q.push(nb); continue; }
+            axis.normalize();
+            double dot = std::max(-1.0, std::min(1.0, (double)nf.dot(nn)));
+            double ang = acos(dot);
+            // determine rotation direction: rotate nn around axis by ang to align with nf
+            // rotate tcv and other vertex positions around axis passing through na
+            auto rotate_point = [&](const Vector3d &P, const Vector3d &O, const Vector3d &ax, double theta)->Vector3d
+            {
+                Vector3d v = P - O;
+                Vector3d k = ax;
+                Vector3d vrot = v * cos(theta) + k.cross(v) * sin(theta) + k * (k.dot(v)) * (1 - cos(theta));
+                return O + vrot;
+            };
+            Vector3d tcv_rot = rotate_point(tcv, na, axis, ang);
+            // Now transform shared edge endpoints into placed coordinates from parent (p3)
+            // find mapping from original shared edge to placed shared edge
+            Vector3d placed_sa, placed_sb;
+            // locate positions of sa and sb in placed3d[f]
+            for (int i=0;i<3;++i)
+            {
+                int vid = fv[i];
+                if (vid==sa) placed_sa = p3[i];
+                if (vid==sb) placed_sb = p3[i];
+            }
+            // original positions of sa/sb in source
+            Vector3d orig_sa = na, orig_sb = nbp;
+            // compute transform T that maps rotated orig points to placed points: translation + rotation in plane
+            // compute 2D mapping by solving for rotation+scale in plane of placed face
+            // Build local 2D coords for orig edge and rotated edge
+            Vector3d e1 = orig_sb - orig_sa; Vector3d e2 = tcv - orig_sa; // before
+            Vector3d r1 = placed_sb - placed_sa; // target edge
+            // find rotation in 3D that maps orig edge to r1 direction and map rotated tc point accordingly
+            // We'll compute scale factor along edge
+            double len_orig = e1.norm(); double len_target = r1.norm(); double scale = (len_orig>1e-12)? (len_target/len_orig) : 1.0;
+            Vector3d dir_orig = (len_orig>1e-12)? (e1 / len_orig) : Vector3d(1,0,0);
+            Vector3d dir_target = (len_target>1e-12)? (r1 / len_target) : dir_orig;
+            // rotation axis to rotate dir_orig to dir_target
+            Vector3d rotAxis = dir_orig.cross(dir_target);
+            double rotAxisLen = rotAxis.norm();
+            double rotAngle = 0.0;
+            if (rotAxisLen > 1e-12)
+            {
+                rotAxis.normalize();
+                rotAngle = acos(std::max(-1.0,std::min(1.0,(double)dir_orig.dot(dir_target))));
+            }
+            // Rotate rotated tcv around orig_sa by rotAngle along rotAxis, then scale and translate to placed_sa
+            Vector3d tcv2 = tcv_rot;
+            if (rotAxisLen > 1e-12)
+            {
+                // Rodrigues on vector relative to orig_sa
+                Vector3d v = tcv_rot - orig_sa;
+                Vector3d k = rotAxis;
+                Vector3d vrot = v * cos(rotAngle) + k.cross(v) * sin(rotAngle) + k * (k.dot(v)) * (1 - cos(rotAngle));
+                tcv2 = orig_sa + vrot;
+            }
+            // scale around orig_sa
+            Vector3d tcv3 = orig_sa + (tcv2 - orig_sa) * scale;
+            // translation to placed
+            Vector3d trans = placed_sa - (orig_sa * scale);
+            Vector3d final0 = placed_sa;
+            Vector3d final1 = placed_sb;
+            Vector3d final2 = tcv3 + trans;
+            placed3d[nb] = { final0, final1, final2 };
+            visited.insert(nb);
+            q.push(nb);
+        }
+    }
+    // project all placed3d triangles into 2D using root's basis
+    for (auto &kv : placed3d)
+    {
+        auto arr = kv.second;
+        std::array<P2,3> tri2;
+        for (int i=0;i<3;++i)
+        {
+            Vector3d p = arr[i];
+            tri2[i].x = (p - origin).dot(ux);
+            tri2[i].y = (p - origin).dot(uy);
+        }
+        out_tris.push_back(tri2);
+    }
+}
+
+// Simple shelf-pack panels by their bounding boxes into sheets of size W x H (units same as projected coords)
+static std::vector<std::vector<std::pair<int,P2>>> packPanels(const std::vector<std::pair<std::vector<P2>, std::vector<P2>>> &polys, double sheetW = 1000.0, double sheetH = 1000.0, double margin = 5.0)
+{
+    struct Item { int id; double w,h; };
+    std::vector<Item> items;
+    for (int i = 0; i < (int)polys.size(); ++i)
+    {
+        // compute bbox of hull
+        const auto &hull = polys[i].second;
+        double minx = 1e30, miny = 1e30, maxx=-1e30, maxy=-1e30;
+        for (auto &p : hull) { minx = std::min(minx,p.x); miny = std::min(miny,p.y); maxx = std::max(maxx,p.x); maxy = std::max(maxy,p.y); }
+        items.push_back({i, maxx-minx + 2*margin, maxy-miny + 2*margin});
+    }
+    // sort by height desc
+    std::vector<int> order(items.size()); for (int i=0;i<(int)items.size();++i) order[i]=i;
+    std::sort(order.begin(), order.end(), [&](int a, int b){ if (items[a].h!=items[b].h) return items[a].h>items[b].h; return items[a].w>items[b].w; });
+
+    std::vector<std::vector<std::pair<int,P2>>> sheets; // per sheet: pairs (poly id, position)
+    for (int idx : order)
+    {
+        auto it = items[idx];
+        bool placed = false;
+        for (int si = 0; si < (int)sheets.size(); ++si)
+        {
+            // compute current used area and try to append in a new row (naive)
+            double usedW = 0, usedH = 0; // compute bounding box of current placements
+            for (auto &pr : sheets[si]) { auto &poly = polys[pr.first].second; double minx=1e30,miny=1e30,maxx=-1e30,maxy=-1e30; for (auto &p:poly){minx=std::min(minx,p.x);miny=std::min(miny,p.y);maxx=std::max(maxx,p.x);maxy=std::max(maxy,p.y);} double w=maxx-minx,h=maxy-miny; usedW = std::max(usedW, pr.second.x + w); usedH = std::max(usedH, pr.second.y + h); }
+            // attempt place at (0, usedH)
+            if (it.w <= sheetW && usedH + it.h <= sheetH)
+            {
+                sheets[si].push_back({it.id, P2{0.0, usedH}});
+                placed = true; break;
+            }
+        }
+        if (!placed)
+        {
+            // new sheet
+            sheets.emplace_back();
+            sheets.back().push_back({it.id, P2{0.0, 0.0}});
+        }
+    }
+    return sheets;
+}
+
+// Save panels as a simple SVG (polygons placed per packing result)
+static void SavePanelsAsSVG(const std::string &path, const SimplMesh &sm, const std::vector<std::vector<int>> &panels)
+{
+    // Convert each panel into a set of flattened triangles (net)
+    std::vector<std::vector<std::array<P2,3>>> panelTris;
+    panelTris.reserve(panels.size());
+    for (auto &pl : panels)
+    {
+        std::vector<std::array<P2,3>> tris;
+        flattenPanelToNet(sm, pl, tris);
+        panelTris.push_back(std::move(tris));
+    }
+    // Compute hulls for packing (use triangle vertices)
+    std::vector<std::pair<std::vector<P2>, std::vector<P2>>> polys; polys.reserve(panelTris.size());
+    for (auto &tris : panelTris)
+    {
+        std::vector<P2> pts;
+        for (auto &t : tris)
+        {
+            pts.push_back(t[0]); pts.push_back(t[1]); pts.push_back(t[2]);
+        }
+        auto hull = convexHull(pts);
+        polys.push_back({pts, hull});
+    }
+    auto sheets = packPanels(polys, 1000.0, 1000.0, 5.0);
+    // produce SVG
+    try
+    {
+        fs::path p(path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path());
+        std::ofstream ofs(path);
+        if (!ofs.is_open()) return;
+        ofs << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        ofs << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\">\n";
+
+        // generate a random color per panel
+        std::mt19937 rng((unsigned)time(nullptr));
+        std::uniform_int_distribution<int> ud(40, 220); // avoid too-dark or too-light
+        std::vector<std::array<int,3>> colors(panelTris.size());
+        for (size_t i = 0; i < colors.size(); ++i)
+        {
+            colors[i][0] = ud(rng);
+            colors[i][1] = ud(rng);
+            colors[i][2] = ud(rng);
+        }
+
+        for (auto &sheet : sheets)
+        {
+            for (auto &pr : sheet)
+            {
+                int pid = pr.first;
+                P2 off = pr.second;
+                // write triangles belonging to panel pid
+                auto &tris = panelTris[pid];
+                auto col = colors[pid % colors.size()];
+                for (auto &t : tris)
+                {
+                    ofs << "<polygon points=\"";
+                    for (int k=0;k<3;++k)
+                    {
+                        double x = t[k].x + off.x + 500.0;
+                        double y = -t[k].y + off.y + 500.0;
+                        ofs << x << "," << y << " ";
+                    }
+                    ofs << "\" fill=\"rgb(" << col[0] << "," << col[1] << "," << col[2] << ")\" fill-opacity=\"0.22\" stroke=\"black\" stroke-width=\"0.8\" />\n";
+                }
+                // removed numbering/labels per request
+            }
+        }
+        ofs << "</svg>\n";
+        ofs.close();
+    }
+    catch (...) { }
+}
+
+// Top-level worker invoked when user presses Y: decompose simplified mesh and save SVG
+static void decomposeAndNestWorker(SimplMesh sm)
+{
+    g_decomp_running.store(true);
+    g_decomp_progress.store(0);
+    // stage 1: panels
+    g_decomp_progress.store(10);
+    auto panels = decomposeToPanels(sm, 30.0);
+    g_decomp_progress.store(50);
+    // stage 2: save SVG (simple packing)
+    g_decomp_lastOutput.clear();
+    std::string out = "outs_simple/panels.svg";
+    SavePanelsAsSVG(out, sm, panels);
+    g_decomp_lastOutput = out;
+    g_decomp_progress.store(100);
+    g_decomp_running.store(false);
+}
+
 // ---------- Main ----------
 int main(int argc, char **argv)
 {
@@ -575,7 +1013,7 @@ int main(int argc, char **argv)
     
     
     // initial target triangles
-    int targetTriangles = std::max(10, (int)src.faces.size() / 40); // start smaller
+    int targetTriangles = std::max(10, (int)src.faces.size() / 1); // start smaller
     // Editable textbox state for target triangles (user requested an editable field)
     bool targetEditing = false;
     std::string targetBuf = std::to_string(targetTriangles);
@@ -786,6 +1224,22 @@ int main(int argc, char **argv)
         }
         if (IsKeyPressed(KEY_SPACE))
             showWire = !showWire;
+
+        // Press Y to decompose the current simplified mesh into paper-cut panels and pack to SVG
+        if (IsKeyPressed(KEY_Y))
+        {
+            if (!g_decomp_running.load())
+            {
+                // capture current simplified mesh (make a copy) and run worker
+                SimplMesh smcopy = simplified;
+                std::thread t(decomposeAndNestWorker, std::move(smcopy));
+                t.detach();
+            }
+            else
+            {
+                std::cerr << "Decomposition already running.\n";
+            }
+        }
 
         // Update camera orbit around center
         camera.position.x = center.x + camRadius * sinf(camYaw) * cosf(camPitch);
@@ -1089,7 +1543,7 @@ int main(int argc, char **argv)
         EndMode3D();
 
         // HUD
-        DrawText("Left: original   Right: simplified", 10, 10, 20, DARKGRAY);
+    DrawText("Left: original   Right: simplified", 10, 10, 20, DARKGRAY);
         DrawText(TextFormat("Original triangles: %d", (int)src.faces.size()), 10, 40, 16, DARKGRAY);
         DrawText(TextFormat("Simplified triangles: %d", (int)simplified.F.size()), 10, 60, 16, DARKGRAY);
 
@@ -1125,6 +1579,20 @@ int main(int argc, char **argv)
         DrawText("Click target box to edit (digits), Enter to apply; R to re-simplify", 10, 110, 14, GRAY);
         DrawText("Left click = place sun | Ctrl+scroll = move sun depth", 10, 130, 14, ORANGE);
         DrawFPS(screenW - 90, 10);
+
+        // Decomposition / nesting progress HUD
+        if (g_decomp_running.load())
+        {
+            int prog = g_decomp_progress.load();
+            int bx = screenW - 300;
+            int by = 40;
+            DrawRectangle(bx, by, 280, 40, Fade(BLACK, 0.6f));
+            DrawText(TextFormat("Decomposing panels... %d%%", prog), bx + 8, by + 8, 14, RAYWHITE);
+        }
+        else if (!g_decomp_lastOutput.empty())
+        {
+            DrawText(TextFormat("Last panels saved: %s", g_decomp_lastOutput.c_str()), 10, 150, 14, DARKGRAY);
+        }
 
         EndDrawing();
 

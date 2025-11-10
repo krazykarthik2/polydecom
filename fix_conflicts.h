@@ -1,0 +1,19 @@
+#pragma once
+#ifdef __INTEL_LLVM_COMPILER
+#pragma push_macro("_mm_div_epi8")
+#undef _mm_div_epi8
+#pragma push_macro("_mm_div_epi16")
+#undef _mm_div_epi16
+#pragma push_macro("_mm_div_epi32")
+#undef _mm_div_epi32
+#pragma push_macro("_mm_div_epi64")
+#undef _mm_div_epi64
+#pragma push_macro("_mm_rem_epi8")
+#undef _mm_rem_epi8
+#pragma push_macro("_mm_rem_epi16")
+#undef _mm_rem_epi16
+#pragma push_macro("_mm_rem_epi32")
+#undef _mm_rem_epi32
+#pragma push_macro("_mm_rem_epi64")
+#undef _mm_rem_epi64
+#endif
