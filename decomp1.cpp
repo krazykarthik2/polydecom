@@ -610,7 +610,7 @@ int main(int argc, char **argv)
                                }
                                g_simpl_done.store(true);
                                g_simpl_running.store(false);
-                               SaveOBJ(*g_simpl_result, "output/simplified.obj");
+                               SaveOBJ(*g_simpl_result, "outs_simple/simplified.obj");
                            });
         worker.detach();
     }
@@ -707,7 +707,7 @@ int main(int argc, char **argv)
                 std::lock_guard<std::mutex> lk(g_simpl_mutex);
                 g_simpl_result.reset(new SimplMesh(std::move(res)));
             }
-            SaveOBJ(*g_simpl_result, "output/simplified.obj");
+            SaveOBJ(*g_simpl_result, "outs_simple/simplified.obj");
             // signal done
             g_simpl_done.store(true);
             g_simpl_running.store(false); });
@@ -726,12 +726,12 @@ int main(int argc, char **argv)
         // compute forward/right in XZ plane from camYaw
         Vector3 forwardDir = {sinf(camYaw), 0.0f, cosf(camYaw)};
         Vector3 rightDir = {cosf(camYaw), 0.0f, -sinf(camYaw)};
-        if (IsKeyDown(KEY_W))
+        if (IsKeyDown(KEY_S))
         {
             center.x += forwardDir.x * moveSpeed;
             center.z += forwardDir.z * moveSpeed;
         }
-        if (IsKeyDown(KEY_S))
+        if (IsKeyDown(KEY_W))
         {
             center.x -= forwardDir.x * moveSpeed;
             center.z -= forwardDir.z * moveSpeed;

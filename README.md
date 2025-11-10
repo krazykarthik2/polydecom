@@ -6,4 +6,4 @@
 run decom1 <path/to/your/objfile.obj>
 ```
 you are good to go
-### Saves the file in output/
+### Saves the file in outs_simple/
